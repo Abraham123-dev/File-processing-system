@@ -1,5 +1,6 @@
 fastapi==0.165.2
 uvicorn[standard]==0.55.0
+python-dotenv==1.2.4
 psycopg[binary,pool]==3.3.9
 boto3==1.44.19
 celery[redis]==5.7.0
