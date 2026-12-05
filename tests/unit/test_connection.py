@@ -1,6 +1,8 @@
+import asyncio
+
 import pytest
 
-from app.database.connection import create_connection_pool
+from app.database.connection import create_async_connection_pool
 
 
 def test_create_connection_pool_requires_database_url(
@@ -10,7 +12,7 @@ def test_create_connection_pool_requires_database_url(
     monkeypatch.delenv("DATABASE_URL", raising=False)
 
     with pytest.raises(RuntimeError, match="DATABASE_URL"):
-        create_connection_pool()
+        create_async_connection_pool()
 
 
 def test_create_connection_pool_remains_closed_until_opened(
@@ -20,9 +22,9 @@ def test_create_connection_pool_remains_closed_until_opened(
         "DATABASE_URL",
         "postgresql://test:test@localhost:5432/test_db",
     )
-    pool = create_connection_pool()
+    pool = create_async_connection_pool()
 
     try:
         assert pool.closed
     finally:
-        pool.close()
+        asyncio.run(pool.close())

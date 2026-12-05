@@ -3,18 +3,25 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from app.database.connection import create_connection_pool
+from app.database.connection import create_async_connection_pool
+from app.storage.r2_storage import R2Storage
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    pool = create_connection_pool()
+    pool = create_async_connection_pool()
+    storage = R2Storage()
     try:
-        pool.open(wait=True)
+        await pool.open(wait=True)
+        await storage.open()
         app.state.db_pool = pool
+        app.state.r2_storage = storage
         yield
     finally:
-        pool.close()
+        try:
+            await storage.close()
+        finally:
+            await pool.close()
 
 
 app = FastAPI(lifespan=lifespan)

@@ -1,9 +1,11 @@
 import os
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
-import boto3
-from botocore.config import Config
+import aioboto3
+from aiobotocore.client import AioBaseClient
+from aiobotocore.config import AioConfig
 from dotenv import load_dotenv
 
 
@@ -43,17 +45,42 @@ class R2Storage:
 
         account_id = settings["R2_ACCOUNT_ID"]
         self._bucket_name = settings["R2_BUCKET_NAME"]
-        self._client = boto3.client(
-            "s3",
-            endpoint_url=f"https://{account_id}.r2.cloudflarestorage.com",
+        self._endpoint_url = (
+            f"https://{account_id}.r2.cloudflarestorage.com"
+        )
+        self._session = aioboto3.Session(
             aws_access_key_id=settings["R2_ACCESS_KEY_ID"],
             aws_secret_access_key=settings["R2_SECRET_ACCESS_KEY"],
             region_name="auto",
-            config=Config(signature_version="s3v4"),
+        )
+        self._client: AioBaseClient | None = None
+        self._exit_stack = AsyncExitStack()
+
+    async def open(self) -> None:
+        if self._client is not None:
+            raise RuntimeError("The R2 client is already open.")
+
+        self._client = await self._exit_stack.enter_async_context(
+            self._session.client(
+                "s3",
+                endpoint_url=self._endpoint_url,
+                config=AioConfig(signature_version="s3v4"),
+            )
         )
 
-    def generate_upload_url(self, staging_key: str) -> str:
-        return self._client.generate_presigned_url(
+    async def close(self) -> None:
+        try:
+            await self._exit_stack.aclose()
+        finally:
+            self._client = None
+
+    def _get_client(self) -> AioBaseClient:
+        if self._client is None:
+            raise RuntimeError("The R2 client must be opened before use.")
+        return self._client
+
+    async def generate_upload_url(self, staging_key: str) -> str:
+        return await self._get_client().generate_presigned_url(
             "put_object",
             Params={
                 "Bucket": self._bucket_name,
@@ -63,8 +90,8 @@ class R2Storage:
             ExpiresIn=UPLOAD_URL_EXPIRY_SECONDS,
         )
 
-    def get_object_metadata(self, key: str) -> ObjectMetadata:
-        response = self._client.head_object(
+    async def get_object_metadata(self, key: str) -> ObjectMetadata:
+        response = await self._get_client().head_object(
             Bucket=self._bucket_name,
             Key=key,
         )
@@ -73,8 +100,8 @@ class R2Storage:
             content_type=response.get("ContentType"),
         )
 
-    def copy_object(self, source_key: str, destination_key: str) -> None:
-        self._client.copy_object(
+    async def copy_object(self, source_key: str, destination_key: str) -> None:
+        await self._get_client().copy_object(
             Bucket=self._bucket_name,
             Key=destination_key,
             CopySource={
@@ -84,13 +111,11 @@ class R2Storage:
             MetadataDirective="COPY",
         )
 
-    def download_object(self, key: str) -> bytes:
-        response = self._client.get_object(
+    async def download_object(self, key: str) -> bytes:
+        response = await self._get_client().get_object(
             Bucket=self._bucket_name,
             Key=key,
         )
         body = response["Body"]
-        try:
-            return body.read()
-        finally:
-            body.close()
+        async with body:
+            return await body.read()

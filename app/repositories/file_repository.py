@@ -6,7 +6,7 @@ from typing import Literal
 from uuid import UUID
 
 from psycopg.rows import class_row
-from psycopg_pool import ConnectionPool
+from psycopg_pool import AsyncConnectionPool
 
 
 UploadStatus = Literal["awaiting_upload", "validated", "rejected"]
@@ -25,10 +25,10 @@ class FileRecord:       #maps returned columns to the dataclass fields
 
 
 class FileRepository:
-    def __init__(self, pool: ConnectionPool) -> None:
+    def __init__(self, pool: AsyncConnectionPool) -> None:
         self._pool = pool
 
-    def create_pending_file(
+    async def create_pending_file(
         self,
         *,
         filename: str,
@@ -48,17 +48,19 @@ class FileRepository:
                 updated_at
         """
 
-        with self._pool.connection() as connection:
-            with connection.cursor(row_factory=class_row(FileRecord)) as cursor:
-                cursor.execute(query, (filename, storage_key))
-                file_record = cursor.fetchone()
+        async with self._pool.connection() as connection:
+            async with connection.cursor(
+                row_factory=class_row(FileRecord)
+            ) as cursor:
+                await cursor.execute(query, (filename, storage_key))
+                file_record = await cursor.fetchone()
 
         if file_record is None:
             raise RuntimeError("Creating the file record returned no row.")
 
         return file_record
 
-    def get_file_by_id(self, file_id: UUID) -> FileRecord | None:
+    async def get_file_by_id(self, file_id: UUID) -> FileRecord | None:
         query = """
             SELECT
                 id,
@@ -73,7 +75,9 @@ class FileRepository:
             WHERE id = %s
         """
 
-        with self._pool.connection() as connection:
-            with connection.cursor(row_factory=class_row(FileRecord)) as cursor:
-                cursor.execute(query, (file_id,))
-                return cursor.fetchone()
+        async with self._pool.connection() as connection:
+            async with connection.cursor(
+                row_factory=class_row(FileRecord)
+            ) as cursor:
+                await cursor.execute(query, (file_id,))
+                return await cursor.fetchone()
