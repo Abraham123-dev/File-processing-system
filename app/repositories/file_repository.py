@@ -31,12 +31,13 @@ class FileRepository:
     async def create_pending_file(
         self,
         *,
+        file_id: UUID,
         filename: str,
         storage_key: str,
     ) -> FileRecord:
         query = """
-            INSERT INTO files (filename, storage_key)
-            VALUES (%s, %s)
+            INSERT INTO files (id, filename, storage_key)
+            VALUES (%s, %s, %s)
             RETURNING
                 id,
                 filename,
@@ -52,7 +53,10 @@ class FileRepository:
             async with connection.cursor(
                 row_factory=class_row(FileRecord)
             ) as cursor:
-                await cursor.execute(query, (filename, storage_key))
+                await cursor.execute(
+                    query,
+                    (file_id, filename, storage_key),
+                )
                 file_record = await cursor.fetchone()
 
         if file_record is None:
