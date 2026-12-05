@@ -1,4 +1,6 @@
-from dataclasses import dataclass
+# a layer that handles the database operations for the files table
+
+from dataclasses import dataclass #a decorator that helps with the special methods like init() and rerp()
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
@@ -11,7 +13,7 @@ UploadStatus = Literal["awaiting_upload", "validated", "rejected"]
 
 
 @dataclass(frozen=True)
-class FileRecord:
+class FileRecord:       #maps returned columns to the dataclass fields
     id: UUID
     filename: str
     storage_key: str
