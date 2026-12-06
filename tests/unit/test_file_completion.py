@@ -63,6 +63,26 @@ class FakeRepository:
         return True
 
 
+class FailFirstValidationRepository(FakeRepository):
+    def __init__(self, file_record: FileRecord) -> None:
+        super().__init__(file_record)
+        self.validation_attempts = 0
+
+    async def mark_file_validated(
+        self,
+        *,
+        file_id: UUID,
+        file_size_bytes: int,
+    ) -> FileRecord | None:
+        self.validation_attempts += 1
+        if self.validation_attempts == 1:
+            raise RuntimeError("Simulated database update failure.")
+        return await super().mark_file_validated(
+            file_id=file_id,
+            file_size_bytes=file_size_bytes,
+        )
+
+
 class FakeStorage:
     def __init__(
         self,
@@ -187,3 +207,31 @@ def test_complete_upload_bounds_download_if_staging_changes_after_head() -> None
     assert repository.file_record is not None
     assert repository.file_record.upload_status == "rejected"
     assert storage.copy_count == 0
+
+
+def test_complete_upload_can_retry_after_copy_when_database_update_fails() -> None:
+    file_id = uuid4()
+    staging_key = f"staging/{file_id}.pdf"
+    final_key = f"files/{file_id}.pdf"
+    content = create_pdf_bytes()
+    repository = FailFirstValidationRepository(create_pending_record(file_id))
+    storage = FakeStorage({staging_key: content})
+    service = FileService(repository, storage)
+
+    with pytest.raises(RuntimeError, match="Simulated database update failure"):
+        asyncio.run(service.complete_upload(file_id))
+
+    assert final_key in storage.objects
+    assert staging_key in storage.objects
+    assert repository.file_record is not None
+    assert repository.file_record.upload_status == "awaiting_upload"
+
+    response = asyncio.run(service.complete_upload(file_id))
+
+    assert response.file_id == file_id
+    assert response.upload_status == "validated"
+    assert response.file_size_bytes == len(content)
+    assert repository.file_record is not None
+    assert repository.file_record.upload_status == "validated"
+    assert repository.validation_attempts == 2
+    assert storage.copy_count == 2
