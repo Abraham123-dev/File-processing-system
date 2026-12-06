@@ -1,3 +1,5 @@
+# this file handles cloudfare R2 operations like generating presigned upload URLS
+
 import os
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
