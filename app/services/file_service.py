@@ -9,10 +9,12 @@ from app.schemas.file_schema import (
 from app.storage.r2_storage import (
     PDF_CONTENT_TYPE,
     R2ObjectNotFoundError,
+    R2ObjectTooLargeError,
     UPLOAD_URL_EXPIRY_SECONDS,
     R2Storage,
 )
 from app.validators.pdf_validator import (
+    MAX_UPLOAD_SIZE_BYTES,
     validate_pdf_content,
     validate_uploaded_object_metadata,
     validate_upload_metadata,
@@ -152,7 +154,15 @@ class FileService:
             content_length=metadata.content_length,
             content_type=metadata.content_type,
         )
-        content = await self._storage.download_object(key)
+        try:
+            content = await self._storage.download_object(
+                key,
+                max_bytes=MAX_UPLOAD_SIZE_BYTES,
+            )
+        except R2ObjectTooLargeError as error:
+            raise ValueError(
+                "Uploaded file exceeds the 10 MiB size limit."
+            ) from error
         validate_pdf_content(
             content=content,
             expected_content_length=metadata.content_length,

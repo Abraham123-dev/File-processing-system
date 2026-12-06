@@ -26,6 +26,10 @@ class R2ObjectNotFoundError(Exception):
     pass
 
 
+class R2ObjectTooLargeError(Exception):
+    pass
+
+
 class R2Storage:
     def __init__(self) -> None:
         project_root = Path(__file__).resolve().parents[2]
@@ -133,7 +137,7 @@ class R2Storage:
             MetadataDirective="COPY",
         )
 
-    async def download_object(self, key: str) -> bytes:
+    async def download_object(self, key: str, *, max_bytes: int) -> bytes:
         try:
             response = await self._get_client().get_object(
                 Bucket=self._bucket_name,
@@ -143,5 +147,18 @@ class R2Storage:
             self._raise_if_object_not_found(error, key)
             raise
         body = response["Body"]
+        content = bytearray()
         async with body:
-            return await body.read()
+            while len(content) <= max_bytes:
+                chunk = await body.read(
+                    min(64 * 1024, max_bytes + 1 - len(content))
+                )
+                if not chunk:
+                    break
+                content.extend(chunk)
+
+        if len(content) > max_bytes:
+            raise R2ObjectTooLargeError(
+                f"The R2 object {key!r} exceeds the allowed download size."
+            )
+        return bytes(content)

@@ -7,28 +7,29 @@ include a frontend.
 
 ## Project status
 
-The current implementation covers upload initiation and completion:
+The current implementation covers the **upload lifecycle**: preparing an
+upload, receiving it directly in object storage, checking it, and finalizing
+the stored file. It does not yet process PDFs into extracted text.
 
 - FastAPI application startup and shutdown manage an asynchronous PostgreSQL
   connection pool and an asynchronous Cloudflare R2 client.
-- `POST /files/initiate` validates upload metadata, creates a pending file row,
-  and returns a temporary presigned upload URL.
+- `POST /files/initiate` validates the request metadata, creates a pending
+  PostgreSQL file row, and returns a temporary presigned upload URL.
 - `POST /files/{file_id}/complete` checks the uploaded object's actual size
-  and content type, parses the PDF with PyMuPDF, copies it from staging to its
-  final R2 key, and records the verified size and status in PostgreSQL.
-- Repeating completion for an already validated file returns the validated
-  result without copying the object again. Invalid files are marked rejected;
-  the staging object is retained.
+  and content type, opens the PDF with PyMuPDF, copies it from a staging key
+  to its final R2 key, and records its verified size and status in PostgreSQL.
+- Repeating completion for an already validated file returns its existing
+  result. Invalid uploads are marked rejected; the staging object is retained.
 - The upload metadata validator requires a `.pdf` filename, the
   `application/pdf` content type, and a declared size from 1 byte to 10 MiB.
 - The R2 bucket is intended to remain private. Uploads use a presigned URL
   rather than making the bucket public.
 
-The API does **not** yet start PDF processing or provide processing status or
-extracted-text endpoints. Celery and Redis are listed as dependencies, but the
-worker and extraction workflow have not been implemented. PyMuPDF is used by
-the completion endpoint to check that the uploaded file can be opened as a
-PDF; page-text extraction is still planned.
+The API does **not** yet enqueue a background job or provide processing-status
+or extracted-text endpoints. Celery and Redis are listed as dependencies, but
+the worker and extraction workflow have not been implemented. PyMuPDF is
+currently used only to check that the uploaded file can be opened as a PDF;
+page-text extraction is still planned.
 
 ## Technology stack
 
@@ -46,7 +47,7 @@ The SQL schema includes `files`, `processing_jobs`, and `extracted_pages`.
 The latter two tables are for the planned processing workflow; their
 application-side queueing, worker, and result APIs are still to be built.
 
-## Architecture
+## Architecture and upload lifecycle
 
 The application separates HTTP handling, business orchestration, persistence,
 and storage:
@@ -60,10 +61,45 @@ HTTP request
        -> R2 storage adapter -> Cloudflare R2
 ```
 
-The API uses async I/O for database and R2 operations. The planned PDF
-extraction work is separate: after upload completion is verified, the API
-should enqueue a Celery task and respond without waiting for extraction.
-PostgreSQL will track the job status and extracted page text.
+The route handles HTTP input and response codes. The controller passes work to
+the service. The service coordinates validation, persistence, and storage;
+the repository owns SQL operations, while the R2 adapter owns object-storage
+operations.
+
+The upload itself follows this sequence:
+
+1. **Request upload instructions.** The client sends a filename, claimed
+   content type, and claimed size to `POST /files/initiate`. Pydantic checks
+   the request shape, and the service validates the metadata.
+2. **Prepare the upload.** The service creates a UUID and two R2 object keys:
+   `staging/<file-id>.pdf` for the client's upload and `files/<file-id>.pdf`
+   for the finalized object. It asks R2 for a presigned `PUT` URL scoped to
+   the staging key and `application/pdf`, then saves the final key and
+   `awaiting_upload` status in PostgreSQL.
+3. **Upload directly to R2.** The API returns the UUID, URL, required header,
+   method, and expiry. The client sends the PDF bytes directly to R2 using
+   that URL. The PDF does not pass through the FastAPI server during this PUT.
+4. **Ask the API to complete the upload.** After the PUT succeeds, the client
+   calls `POST /files/{file_id}/complete`. The service looks up the file row,
+   checks staging-object metadata from R2, downloads at most 10 MiB plus one
+   byte, and checks that the bytes can be opened as a PDF. The bounded read
+   protects the API even if the object changes between the metadata check and
+   download. It enforces the actual object size limit of 1 byte to 10 MiB; it
+   does not compare the actual size with the size claimed at initiation.
+5. **Finalize.** If the staged object is valid, the service copies it to the
+   final R2 key and verifies the final object too. The repository records the
+   actual byte size and changes the file status to `validated`.
+
+The staging key is derived from the UUID and is not stored separately. The
+final key is persisted in the `files` table. PostgreSQL stores metadata and
+status, not the PDF bytes.
+
+The API uses async I/O for database and R2 network operations. PDF parsing
+currently happens synchronously inside the completion request and is bounded
+by the 10 MiB object limit. This is reasonable for the current small-file
+development flow, but it has not been load-tested; substantial simultaneous
+PDF validation may affect API responsiveness. The later extraction workload
+is intended to run in a separate Celery worker.
 
 ## Current API
 
@@ -90,9 +126,23 @@ The endpoint responds with `201 Created` and a JSON object containing:
 - `required_headers`
 - `expires_in_seconds`
 
-The client must upload to the returned URL using the returned method and
-headers. The URL expires after 15 minutes. Treat it as a temporary credential:
-do not publish it or include it in logs.
+Example response:
+
+```json
+{
+  "file_id": "00000000-0000-0000-0000-000000000000",
+  "upload_url": "<temporary-presigned-url>",
+  "upload_method": "PUT",
+  "required_headers": {
+    "Content-Type": "application/pdf"
+  },
+  "expires_in_seconds": 900
+}
+```
+
+The client must upload the PDF bytes to `upload_url` using `upload_method` and
+all `required_headers`. The URL expires after 15 minutes. It is a temporary
+credential: keep it private and do not write it to logs.
 
 The service creates a staging key (`staging/<file-id>.pdf`) for the upload and
 stores the final key (`files/<file-id>.pdf`) in the `files` table.
@@ -108,8 +158,57 @@ validated with the actual byte size.
 It returns `200 OK` with the file ID, validated status, and verified file size.
 Calling it before the object is available returns `409 Conflict`. An invalid
 file is marked rejected and returns `422 Unprocessable Entity`; a file ID with
-no database record returns `404 Not Found`. Completion does not enqueue a
-processing job yet.
+no database record returns `404 Not Found`. Calling completion again after
+successful validation returns the existing validated result without repeating
+the copy. A file already marked rejected returns `409 Conflict`. Completion
+does not enqueue a processing job yet.
+
+Example success response:
+
+```json
+{
+  "file_id": "00000000-0000-0000-0000-000000000000",
+  "upload_status": "validated",
+  "file_size_bytes": 2048
+}
+```
+
+### Client integration sequence
+
+An integrating application should:
+
+1. Call `POST /files/initiate` with the PDF metadata.
+2. Upload the PDF bytes to the returned presigned URL with the returned
+   method and headers.
+3. Only after the storage upload succeeds, call
+   `POST /files/{file_id}/complete`.
+4. Treat a successful completion response as “file upload validated,” not
+   “PDF processing finished.” Processing-status and results endpoints are
+   not available yet.
+
+If the upload URL expires before the client uploads, the client must request
+new upload instructions; the current API does not include an endpoint to
+refresh an existing URL. If completion returns `409` because the object is not
+available yet, the client can retry completion after confirming its R2 PUT
+finished. Invalid uploads are rejected rather than automatically retried.
+
+## Current guarantees and limits
+
+- **Metadata checks are not byte verification.** The initiation request's
+  size and content type are client claims. Completion checks the R2 object's
+  actual size and content type and parses the bytes as a PDF.
+- **The size limit is checked at completion.** A client can still upload an
+  oversized object to R2 before completion rejects it; the current API does
+  not enforce a storage-side upload-size condition.
+- **Completion retries are safe after success.** A repeated call for a
+  validated record returns the stored result. This does not yet provide a
+  general retry system for database or R2 outages.
+- **Authentication is not implemented.** Do not expose this API publicly as
+  a production service until access control, abuse protection, and related
+  operational controls have been designed.
+- **Tests use fakes for external services.** They exercise service behavior
+  but do not prove credentials, live R2 permissions, PostgreSQL deployment
+  configuration, bucket CORS, or end-to-end network behavior.
 
 FastAPI's interactive API documentation is available at `/docs` when the
 application is running.
@@ -178,13 +277,14 @@ python -m pytest
 
 ## Remaining work
 
-1. Implement reliable job creation and dispatch to Celery/Redis. Return
+1. Add authentication/authorization and operational protections before
+   exposing the upload API to untrusted clients.
+2. Implement reliable job creation and dispatch to Celery/Redis. Return
    `202 Accepted` when processing has actually been accepted for asynchronous
    execution.
-2. Implement a worker that extracts text per page with PyMuPDF and records
+3. Implement a worker that extracts text per page with PyMuPDF and records
    success, failure, retries, and extracted pages in PostgreSQL.
-3. Add API endpoints for clients to check processing status and retrieve
+4. Add API endpoints for clients to check processing status and retrieve
    results.
-4. Decide and implement the authentication and authorization expected for
-   integrating applications; add operational configuration and deployment
-   support when ready.
+5. Add operational configuration, deployment support, and live integration
+   testing when ready.

@@ -13,9 +13,11 @@ from app.services.file_service import (
     InvalidUploadedFileError,
     UploadNotReadyError,
 )
+from app.validators.pdf_validator import MAX_UPLOAD_SIZE_BYTES
 from app.storage.r2_storage import (
     ObjectMetadata,
     R2ObjectNotFoundError,
+    R2ObjectTooLargeError,
 )
 
 
@@ -62,8 +64,13 @@ class FakeRepository:
 
 
 class FakeStorage:
-    def __init__(self, objects: dict[str, bytes]) -> None:
+    def __init__(
+        self,
+        objects: dict[str, bytes],
+        reported_lengths: dict[str, int] | None = None,
+    ) -> None:
         self.objects = objects
+        self.reported_lengths = reported_lengths or {}
         self.copy_count = 0
 
     async def get_object_metadata(self, key: str) -> ObjectMetadata:
@@ -71,14 +78,16 @@ class FakeStorage:
         if content is None:
             raise R2ObjectNotFoundError(key)
         return ObjectMetadata(
-            content_length=len(content),
+            content_length=self.reported_lengths.get(key, len(content)),
             content_type="application/pdf",
         )
 
-    async def download_object(self, key: str) -> bytes:
+    async def download_object(self, key: str, *, max_bytes: int) -> bytes:
         content = self.objects.get(key)
         if content is None:
             raise R2ObjectNotFoundError(key)
+        if len(content) > max_bytes:
+            raise R2ObjectTooLargeError(key)
         return content
 
     async def copy_object(self, source_key: str, destination_key: str) -> None:
@@ -160,3 +169,21 @@ def test_complete_upload_leaves_record_pending_if_staging_object_is_missing() ->
 
     assert repository.file_record is not None
     assert repository.file_record.upload_status == "awaiting_upload"
+
+
+def test_complete_upload_bounds_download_if_staging_changes_after_head() -> None:
+    file_id = uuid4()
+    staging_key = f"staging/{file_id}.pdf"
+    repository = FakeRepository(create_pending_record(file_id))
+    storage = FakeStorage(
+        {staging_key: b"x" * (MAX_UPLOAD_SIZE_BYTES + 1)},
+        reported_lengths={staging_key: 1024},
+    )
+    service = FileService(repository, storage)
+
+    with pytest.raises(InvalidUploadedFileError):
+        asyncio.run(service.complete_upload(file_id))
+
+    assert repository.file_record is not None
+    assert repository.file_record.upload_status == "rejected"
+    assert storage.copy_count == 0
