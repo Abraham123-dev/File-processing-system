@@ -1,0 +1,162 @@
+import asyncio
+from dataclasses import replace
+from datetime import datetime, timezone
+from uuid import UUID, uuid4
+
+import pymupdf
+import pytest
+
+from app.repositories.file_repository import FileRecord
+from app.schemas.file_schema import UploadCompletionResponse
+from app.services.file_service import (
+    FileService,
+    InvalidUploadedFileError,
+    UploadNotReadyError,
+)
+from app.storage.r2_storage import (
+    ObjectMetadata,
+    R2ObjectNotFoundError,
+)
+
+
+class FakeRepository:
+    def __init__(self, file_record: FileRecord | None = None) -> None:
+        self.file_record = file_record
+
+    async def get_file_by_id(self, file_id: UUID) -> FileRecord | None:
+        if self.file_record is not None and self.file_record.id == file_id:
+            return self.file_record
+        return None
+
+    async def mark_file_validated(
+        self,
+        *,
+        file_id: UUID,
+        file_size_bytes: int,
+    ) -> FileRecord | None:
+        if (
+            self.file_record is None
+            or self.file_record.id != file_id
+            or self.file_record.upload_status != "awaiting_upload"
+        ):
+            return None
+        self.file_record = replace(
+            self.file_record,
+            file_size_bytes=file_size_bytes,
+            upload_status="validated",
+        )
+        return self.file_record
+
+    async def mark_file_rejected(self, file_id: UUID) -> bool:
+        if (
+            self.file_record is None
+            or self.file_record.id != file_id
+            or self.file_record.upload_status != "awaiting_upload"
+        ):
+            return False
+        self.file_record = replace(
+            self.file_record,
+            upload_status="rejected",
+        )
+        return True
+
+
+class FakeStorage:
+    def __init__(self, objects: dict[str, bytes]) -> None:
+        self.objects = objects
+        self.copy_count = 0
+
+    async def get_object_metadata(self, key: str) -> ObjectMetadata:
+        content = self.objects.get(key)
+        if content is None:
+            raise R2ObjectNotFoundError(key)
+        return ObjectMetadata(
+            content_length=len(content),
+            content_type="application/pdf",
+        )
+
+    async def download_object(self, key: str) -> bytes:
+        content = self.objects.get(key)
+        if content is None:
+            raise R2ObjectNotFoundError(key)
+        return content
+
+    async def copy_object(self, source_key: str, destination_key: str) -> None:
+        content = self.objects.get(source_key)
+        if content is None:
+            raise R2ObjectNotFoundError(source_key)
+        self.objects[destination_key] = content
+        self.copy_count += 1
+
+
+def create_pdf_bytes() -> bytes:
+    document = pymupdf.open()
+    document.new_page()
+    content = document.tobytes()
+    document.close()
+    return content
+
+
+def create_pending_record(file_id: UUID) -> FileRecord:
+    now = datetime.now(timezone.utc)
+    return FileRecord(
+        id=file_id,
+        filename="report.pdf",
+        storage_key=f"files/{file_id}.pdf",
+        content_type="application/pdf",
+        file_size_bytes=None,
+        upload_status="awaiting_upload",
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def test_complete_upload_validates_copies_and_is_idempotent() -> None:
+    file_id = uuid4()
+    staging_key = f"staging/{file_id}.pdf"
+    content = create_pdf_bytes()
+    repository = FakeRepository(create_pending_record(file_id))
+    storage = FakeStorage({staging_key: content})
+    service = FileService(repository, storage)
+
+    first_response = asyncio.run(service.complete_upload(file_id))
+    second_response = asyncio.run(service.complete_upload(file_id))
+
+    expected_response = UploadCompletionResponse(
+        file_id=file_id,
+        upload_status="validated",
+        file_size_bytes=len(content),
+    )
+    assert first_response == expected_response
+    assert second_response == expected_response
+    assert storage.copy_count == 1
+    assert repository.file_record is not None
+    assert repository.file_record.upload_status == "validated"
+
+
+def test_complete_upload_rejects_non_pdf_and_keeps_staging_object() -> None:
+    file_id = uuid4()
+    staging_key = f"staging/{file_id}.pdf"
+    repository = FakeRepository(create_pending_record(file_id))
+    storage = FakeStorage({staging_key: b"not a PDF"})
+    service = FileService(repository, storage)
+
+    with pytest.raises(InvalidUploadedFileError):
+        asyncio.run(service.complete_upload(file_id))
+
+    assert repository.file_record is not None
+    assert repository.file_record.upload_status == "rejected"
+    assert staging_key in storage.objects
+    assert storage.copy_count == 0
+
+
+def test_complete_upload_leaves_record_pending_if_staging_object_is_missing() -> None:
+    file_id = uuid4()
+    repository = FakeRepository(create_pending_record(file_id))
+    service = FileService(repository, FakeStorage({}))
+
+    with pytest.raises(UploadNotReadyError):
+        asyncio.run(service.complete_upload(file_id))
+
+    assert repository.file_record is not None
+    assert repository.file_record.upload_status == "awaiting_upload"

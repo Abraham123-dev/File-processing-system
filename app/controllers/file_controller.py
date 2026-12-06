@@ -1,4 +1,7 @@
+from uuid import UUID
+
 from app.schemas.file_schema import (
+    UploadCompletionResponse,
     UploadInitiationRequest,
     UploadInitiationResponse,
 )
@@ -14,4 +17,10 @@ class FileController:
         request: UploadInitiationRequest,
     ) -> UploadInitiationResponse:
         return await self._service.initiate_upload(request)
+
+    async def complete_upload(
+        self,
+        file_id: UUID,
+    ) -> UploadCompletionResponse:
+        return await self._service.complete_upload(file_id)
         

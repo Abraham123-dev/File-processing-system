@@ -33,3 +33,9 @@ class UploadInitiationResponse(BaseModel):
     upload_method: Literal["PUT"]
     required_headers: dict[str, str]
     expires_in_seconds: int
+
+
+class UploadCompletionResponse(BaseModel):
+    file_id: UUID
+    upload_status: Literal["validated"]
+    file_size_bytes: int

@@ -7,21 +7,28 @@ include a frontend.
 
 ## Project status
 
-The current implementation covers the first step of the upload workflow:
+The current implementation covers upload initiation and completion:
 
 - FastAPI application startup and shutdown manage an asynchronous PostgreSQL
   connection pool and an asynchronous Cloudflare R2 client.
 - `POST /files/initiate` validates upload metadata, creates a pending file row,
   and returns a temporary presigned upload URL.
+- `POST /files/{file_id}/complete` checks the uploaded object's actual size
+  and content type, parses the PDF with PyMuPDF, copies it from staging to its
+  final R2 key, and records the verified size and status in PostgreSQL.
+- Repeating completion for an already validated file returns the validated
+  result without copying the object again. Invalid files are marked rejected;
+  the staging object is retained.
 - The upload metadata validator requires a `.pdf` filename, the
   `application/pdf` content type, and a declared size from 1 byte to 10 MiB.
 - The R2 bucket is intended to remain private. Uploads use a presigned URL
   rather than making the bucket public.
 
-The API does **not** yet verify the uploaded PDF bytes, start PDF processing,
-or provide processing status or extracted-text endpoints. Celery, Redis, and
-PyMuPDF are listed as dependencies, but the worker and extraction workflow
-have not been implemented.
+The API does **not** yet start PDF processing or provide processing status or
+extracted-text endpoints. Celery and Redis are listed as dependencies, but the
+worker and extraction workflow have not been implemented. PyMuPDF is used by
+the completion endpoint to check that the uploaded file can be opened as a
+PDF; page-text extraction is still planned.
 
 ## Technology stack
 
@@ -88,9 +95,21 @@ headers. The URL expires after 15 minutes. Treat it as a temporary credential:
 do not publish it or include it in logs.
 
 The service creates a staging key (`staging/<file-id>.pdf`) for the upload and
-stores the final key (`files/<file-id>.pdf`) in the `files` table. The staging
-object is not yet verified or promoted to the final key; that is part of the
-future upload-completion flow.
+stores the final key (`files/<file-id>.pdf`) in the `files` table.
+
+### `POST /files/{file_id}/complete`
+
+Call this after uploading the PDF to the presigned URL. The endpoint checks
+that the staging object exists, is within the 10 MiB limit, has the expected
+content type, and can be opened as a PDF by PyMuPDF. It then copies the object
+to its final key, verifies the final object, and marks the database record as
+validated with the actual byte size.
+
+It returns `200 OK` with the file ID, validated status, and verified file size.
+Calling it before the object is available returns `409 Conflict`. An invalid
+file is marked rejected and returns `422 Unprocessable Entity`; a file ID with
+no database record returns `404 Not Found`. Completion does not enqueue a
+processing job yet.
 
 FastAPI's interactive API documentation is available at `/docs` when the
 application is running.
@@ -159,16 +178,13 @@ python -m pytest
 
 ## Remaining work
 
-1. Add an upload-completion endpoint that checks the staging object, verifies
-   its actual size and PDF content, copies it to the final key, and updates the
-   file record.
-2. Implement reliable job creation and dispatch to Celery/Redis. Return
+1. Implement reliable job creation and dispatch to Celery/Redis. Return
    `202 Accepted` when processing has actually been accepted for asynchronous
    execution.
-3. Implement a worker that extracts text per page with PyMuPDF and records
+2. Implement a worker that extracts text per page with PyMuPDF and records
    success, failure, retries, and extracted pages in PostgreSQL.
-4. Add API endpoints for clients to check processing status and retrieve
+3. Add API endpoints for clients to check processing status and retrieve
    results.
-5. Decide and implement the authentication and authorization expected for
+4. Decide and implement the authentication and authorization expected for
    integrating applications; add operational configuration and deployment
    support when ready.

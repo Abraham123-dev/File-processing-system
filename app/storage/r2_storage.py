@@ -8,6 +8,7 @@ from pathlib import Path
 import aioboto3
 from aiobotocore.client import AioBaseClient
 from aiobotocore.config import AioConfig
+from botocore.exceptions import ClientError
 from dotenv import load_dotenv
 
 
@@ -19,6 +20,10 @@ PDF_CONTENT_TYPE = "application/pdf"
 class ObjectMetadata:
     content_length: int
     content_type: str | None
+
+
+class R2ObjectNotFoundError(Exception):
+    pass
 
 
 class R2Storage:
@@ -81,6 +86,17 @@ class R2Storage:
             raise RuntimeError("The R2 client must be opened before use.")
         return self._client
 
+    @staticmethod
+    def _raise_if_object_not_found(error: ClientError, key: str) -> None:
+        error_code = str(error.response.get("Error", {}).get("Code", ""))
+        status_code = error.response.get(
+            "ResponseMetadata", {}
+        ).get("HTTPStatusCode")
+        if error_code in {"404", "NoSuchKey", "NotFound"} or status_code == 404:
+            raise R2ObjectNotFoundError(
+                f"The R2 object {key!r} does not exist."
+            ) from error
+
     async def generate_upload_url(self, staging_key: str) -> str:
         return await self._get_client().generate_presigned_url(
             "put_object",
@@ -93,10 +109,14 @@ class R2Storage:
         )
 
     async def get_object_metadata(self, key: str) -> ObjectMetadata:
-        response = await self._get_client().head_object(
-            Bucket=self._bucket_name,
-            Key=key,
-        )
+        try:
+            response = await self._get_client().head_object(
+                Bucket=self._bucket_name,
+                Key=key,
+            )
+        except ClientError as error:
+            self._raise_if_object_not_found(error, key)
+            raise
         return ObjectMetadata(
             content_length=response["ContentLength"],
             content_type=response.get("ContentType"),
@@ -114,10 +134,14 @@ class R2Storage:
         )
 
     async def download_object(self, key: str) -> bytes:
-        response = await self._get_client().get_object(
-            Bucket=self._bucket_name,
-            Key=key,
-        )
+        try:
+            response = await self._get_client().get_object(
+                Bucket=self._bucket_name,
+                Key=key,
+            )
+        except ClientError as error:
+            self._raise_if_object_not_found(error, key)
+            raise
         body = response["Body"]
         async with body:
             return await body.read()

@@ -85,3 +85,47 @@ class FileRepository:
             ) as cursor:
                 await cursor.execute(query, (file_id,))
                 return await cursor.fetchone()
+
+    async def mark_file_validated(
+        self,
+        *,
+        file_id: UUID,
+        file_size_bytes: int,
+    ) -> FileRecord | None:
+        query = """
+            UPDATE files
+            SET
+                file_size_bytes = %s,
+                upload_status = 'validated',
+                updated_at = now()
+            WHERE id = %s AND upload_status = 'awaiting_upload'
+            RETURNING
+                id,
+                filename,
+                storage_key,
+                content_type,
+                file_size_bytes,
+                upload_status,
+                created_at,
+                updated_at
+        """
+
+        async with self._pool.connection() as connection:
+            async with connection.cursor(
+                row_factory=class_row(FileRecord)
+            ) as cursor:
+                await cursor.execute(query, (file_size_bytes, file_id))
+                return await cursor.fetchone()
+
+    async def mark_file_rejected(self, file_id: UUID) -> bool:
+        query = """
+            UPDATE files
+            SET upload_status = 'rejected', updated_at = now()
+            WHERE id = %s AND upload_status = 'awaiting_upload'
+            RETURNING id
+        """
+
+        async with self._pool.connection() as connection:
+            async with connection.cursor() as cursor:
+                await cursor.execute(query, (file_id,))
+                return await cursor.fetchone() is not None
