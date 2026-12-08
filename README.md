@@ -7,9 +7,10 @@ include a frontend.
 
 ## Project status
 
-The current implementation covers the **upload lifecycle**: preparing an
-upload, receiving it directly in object storage, checking it, and finalizing
-the stored file. It does not yet process PDFs into extracted text.
+The current implementation covers the upload lifecycle and asynchronous
+processing: preparing an upload, validating and finalizing it, creating a
+processing job, dispatching that job to Celery through Redis, and extracting
+page text in a worker.
 
 - FastAPI application startup and shutdown manage an asynchronous PostgreSQL
   connection pool and an asynchronous Cloudflare R2 client.
@@ -17,19 +18,21 @@ the stored file. It does not yet process PDFs into extracted text.
   PostgreSQL file row, and returns a temporary presigned upload URL.
 - `POST /files/{file_id}/complete` checks the uploaded object's actual size
   and content type, opens the PDF with PyMuPDF, copies it from a staging key
-  to its final R2 key, and records its verified size and status in PostgreSQL.
-- Repeating completion for an already validated file returns its existing
-  result. Invalid uploads are marked rejected; the staging object is retained.
+  to its final R2 key, records its verified size and status in PostgreSQL,
+  creates or reuses one processing job, and publishes the job ID to Celery.
+- A synchronous Celery worker downloads the finalized object, extracts text
+  per page with PyMuPDF, and stores page results and job status in PostgreSQL.
+- Temporary worker failures are retried up to the job's configured attempt
+  limit. Repeated completion requests reuse the existing job; invalid uploads
+  are marked rejected and the staging object is retained.
 - The upload metadata validator requires a `.pdf` filename, the
   `application/pdf` content type, and a declared size from 1 byte to 10 MiB.
 - The R2 bucket is intended to remain private. Uploads use a presigned URL
   rather than making the bucket public.
 
-The API does **not** yet enqueue a background job or provide processing-status
-or extracted-text endpoints. Celery and Redis are listed as dependencies, but
-the worker and extraction workflow have not been implemented. PyMuPDF is
-currently used only to check that the uploaded file can be opened as a PDF;
-page-text extraction is still planned.
+The API does not yet provide processing-status or extracted-text retrieval
+endpoints. Job state and extracted pages are persisted in PostgreSQL, but
+clients currently only receive the job ID from upload completion.
 
 ## Technology stack
 
@@ -39,13 +42,14 @@ page-text extraction is still planned.
 | Request/response validation | Pydantic |
 | Database | PostgreSQL, using Psycopg 3 async connection pooling and parameterized SQL |
 | Object storage | Cloudflare R2 through its S3-compatible API and `aioboto3` |
-| Background processing target | Celery with Redis as the broker (not wired up yet) |
-| PDF extraction target | PyMuPDF (extraction code not implemented yet) |
+| Background processing | Celery with Redis as the broker |
+| PDF validation and text extraction | PyMuPDF |
 | Tests | pytest |
 
 The SQL schema includes `files`, `processing_jobs`, and `extracted_pages`.
-The latter two tables are for the planned processing workflow; their
-application-side queueing, worker, and result APIs are still to be built.
+The application creates processing jobs and the worker writes extracted pages.
+The API endpoints for querying those jobs and retrieving extracted text are
+still to be built.
 
 ## Architecture and upload lifecycle
 
@@ -86,20 +90,36 @@ The upload itself follows this sequence:
    protects the API even if the object changes between the metadata check and
    download. It enforces the actual object size limit of 1 byte to 10 MiB; it
    does not compare the actual size with the size claimed at initiation.
-5. **Finalize.** If the staged object is valid, the service copies it to the
-   final R2 key and verifies the final object too. The repository records the
-   actual byte size and changes the file status to `validated`.
+5. **Finalize and create a job.** If the staged object is valid, the service
+   copies it to the final R2 key and verifies the final object too. The
+   repository records the actual byte size and changes the file status to
+   `validated`. The processing-job repository creates or reuses the unique
+   job for that file.
+6. **Dispatch and respond.** The API publishes the processing-job ID to
+   Celery using Redis as the broker. Once publication succeeds, the completion
+   endpoint returns `202 Accepted`. If Redis is unavailable, the endpoint
+   returns `503`; the client can retry completion, which reuses the same
+   database job and tries dispatch again.
+7. **Process in the worker.** The Celery worker looks up the final R2 key,
+   downloads the PDF, extracts text page by page, and writes the text and
+   `succeeded` status to PostgreSQL. Temporary storage/database failures are
+   retried up to the job's `max_attempts`; permanent errors end in `failed`.
 
 The staging key is derived from the UUID and is not stored separately. The
 final key is persisted in the `files` table. PostgreSQL stores metadata and
 status, not the PDF bytes.
 
-The API uses async I/O for database and R2 network operations. PDF parsing
-currently happens synchronously inside the completion request and is bounded
-by the 10 MiB object limit. This is reasonable for the current small-file
-development flow, but it has not been load-tested; substantial simultaneous
-PDF validation may affect API responsiveness. The later extraction workload
-is intended to run in a separate Celery worker.
+The API uses async I/O for database and R2 network operations. PDF validation
+still happens synchronously in the completion request and is bounded by the
+10 MiB limit; text extraction happens in the worker. Neither path has been
+load-tested.
+
+The Celery task and processing service are synchronous. PDF parsing with
+PyMuPDF is called synchronously, and declaring the task as `async def` would
+require an async-compatible worker setup; it would not make the regular Celery
+task run asynchronously by itself. The worker reuses the async R2 adapter by
+running its download coroutine with `asyncio.run()`. This keeps asynchronous
+storage I/O at the adapter boundary without changing the task execution model.
 
 ## Current API
 
@@ -153,15 +173,16 @@ Call this after uploading the PDF to the presigned URL. The endpoint checks
 that the staging object exists, is within the 10 MiB limit, has the expected
 content type, and can be opened as a PDF by PyMuPDF. It then copies the object
 to its final key, verifies the final object, and marks the database record as
-validated with the actual byte size.
+validated with the actual byte size. It creates or reuses the processing job
+for this file, then publishes the job ID to Celery through Redis.
 
-It returns `200 OK` with the file ID, validated status, and verified file size.
-Calling it before the object is available returns `409 Conflict`. An invalid
-file is marked rejected and returns `422 Unprocessable Entity`; a file ID with
-no database record returns `404 Not Found`. Calling completion again after
-successful validation returns the existing validated result without repeating
-the copy. A file already marked rejected returns `409 Conflict`. Completion
-does not enqueue a processing job yet.
+After the broker accepts the job, it returns `202 Accepted` with the file ID,
+verified file size, processing-job ID, and current processing status. Calling
+it before the object is available returns `409 Conflict`. An invalid file is
+marked rejected and returns `422 Unprocessable Entity`; a file ID with no
+database record returns `404 Not Found`. If Redis is unavailable, the endpoint
+returns `503 Service Unavailable`; the client should retry the same completion
+request. The existing job row is reused, preventing multiple jobs for a file.
 
 Example success response:
 
@@ -169,7 +190,9 @@ Example success response:
 {
   "file_id": "00000000-0000-0000-0000-000000000000",
   "upload_status": "validated",
-  "file_size_bytes": 2048
+  "file_size_bytes": 2048,
+  "processing_job_id": "11111111-1111-1111-1111-111111111111",
+  "processing_status": "queued"
 }
 ```
 
@@ -182,15 +205,16 @@ An integrating application should:
    method and headers.
 3. Only after the storage upload succeeds, call
    `POST /files/{file_id}/complete`.
-4. Treat a successful completion response as “file upload validated,” not
-   “PDF processing finished.” Processing-status and results endpoints are
-   not available yet.
+4. Treat `202 Accepted` as “processing was accepted,” not “PDF processing
+   finished.” Save the returned processing-job ID so the client can use the
+   future status/results endpoints.
 
 If the upload URL expires before the client uploads, the client must request
 new upload instructions; the current API does not include an endpoint to
 refresh an existing URL. If completion returns `409` because the object is not
 available yet, the client can retry completion after confirming its R2 PUT
-finished. Invalid uploads are rejected rather than automatically retried.
+finished. If completion returns `503`, retry it when Redis is available;
+invalid uploads are rejected rather than automatically retried.
 
 ## Current guarantees and limits
 
@@ -200,9 +224,16 @@ finished. Invalid uploads are rejected rather than automatically retried.
 - **The size limit is checked at completion.** A client can still upload an
   oversized object to R2 before completion rejects it; the current API does
   not enforce a storage-side upload-size condition.
-- **Completion retries are safe after success.** A repeated call for a
-  validated record returns the stored result. This does not yet provide a
-  general retry system for database or R2 outages.
+- **Job creation is unique per file.** The database's unique `file_id` on
+  `processing_jobs` means completion retries reuse the existing job.
+- **Broker dispatch is not transactional with PostgreSQL.** The database job
+  is saved before publishing to Redis. If the broker is unavailable, the API
+  returns `503` and relies on the client retrying completion. This first
+  version does not have a background outbox/relay that recovers jobs if the
+  client never retries.
+- **Workers may receive a task more than once.** The worker writes pages with
+  a unique `(file_id, page_number)` key and only transitions an active job to
+  `succeeded`, so repeated deliveries do not create duplicate page rows.
 - **Authentication is not implemented.** Do not expose this API publicly as
   a production service until access control, abuse protection, and related
   operational controls have been designed.
@@ -219,9 +250,12 @@ application is running.
 
 - Python
 - A PostgreSQL database
+- A Redis server reachable by the API and Celery worker
 - A private Cloudflare R2 bucket and credentials with access to that bucket
 
-Docker is not part of the current local development workflow.
+Docker is optional; Redis can be local or managed. The API can start without
+Redis configured, but upload completion cannot return `202` until Celery can
+publish the processing job.
 
 ### Install dependencies
 
@@ -246,6 +280,7 @@ Set these variables in `.env`:
 | Variable | Purpose |
 | --- | --- |
 | `DATABASE_URL` | PostgreSQL connection URL |
+| `REDIS_URL` | Redis broker URL, for example `redis://localhost:6379/0` |
 | `R2_ACCOUNT_ID` | Cloudflare account ID used to form the R2 endpoint |
 | `R2_BUCKET_NAME` | Private R2 bucket name |
 | `R2_ACCESS_KEY_ID` | R2 S3 API access key ID |
@@ -256,8 +291,8 @@ Keep `.env` and its values private. Do not commit credentials.
 ### Initialize the database
 
 Apply [`sql/schema.sql`](sql/schema.sql) to the PostgreSQL database once. It
-creates the tables used by the current upload code and the planned processing
-workflow; it is not an idempotent migration script.
+creates the tables used by upload and processing; it is not an idempotent
+migration script.
 
 ### Run the API
 
@@ -266,6 +301,15 @@ python -m uvicorn app.main:app --reload
 ```
 
 Then open `http://127.0.0.1:8000/docs` to inspect the API.
+
+Run a Celery worker in a second PowerShell window:
+
+```powershell
+celery -A app.workers.celery_app:celery_app worker --loglevel=INFO --pool=solo
+```
+
+`--pool=solo` is suitable for local development on Windows. The worker and
+API must use the same `DATABASE_URL`, `REDIS_URL`, and R2 credentials.
 
 ## Tests
 
@@ -279,12 +323,9 @@ python -m pytest
 
 1. Add authentication/authorization and operational protections before
    exposing the upload API to untrusted clients.
-2. Implement reliable job creation and dispatch to Celery/Redis. Return
-   `202 Accepted` when processing has actually been accepted for asynchronous
-   execution.
-3. Implement a worker that extracts text per page with PyMuPDF and records
-   success, failure, retries, and extracted pages in PostgreSQL.
-4. Add API endpoints for clients to check processing status and retrieve
-   results.
-5. Add operational configuration, deployment support, and live integration
-   testing when ready.
+2. Add API endpoints for clients to check processing status and retrieve
+   extracted text.
+3. Add a background dispatch relay/outbox if processing jobs must recover
+   automatically when Redis is unavailable and clients do not retry.
+4. Add operational configuration, deployment support, live R2/PostgreSQL/
+   Redis integration tests, and load testing when ready.
