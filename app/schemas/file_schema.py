@@ -39,3 +39,10 @@ class UploadCompletionResponse(BaseModel):
     file_id: UUID
     upload_status: Literal["validated"]
     file_size_bytes: int
+    processing_job_id: UUID
+    processing_status: Literal[
+        "queued",
+        "processing",
+        "succeeded",
+        "failed",
+    ]

@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from app.controllers.file_controller import FileController
 from app.repositories.file_repository import FileRepository
+from app.repositories.processing_job_repository import ProcessingJobRepository
 from app.schemas.file_schema import (
     UploadCompletionResponse,
     UploadInitiationRequest,
@@ -18,14 +19,16 @@ from app.services.file_service import (
     UploadNotReadyError,
 )
 from app.storage.r2_storage import R2Storage
+from app.workers.queue import ProcessingQueueUnavailableError
 
 router = APIRouter(prefix="/files", tags=["files"])
 
 
 def get_file_controller(request: Request) -> FileController:
     repository = FileRepository(request.app.state.db_pool)
+    processing_jobs = ProcessingJobRepository(request.app.state.db_pool)
     storage: R2Storage = request.app.state.r2_storage
-    service = FileService(repository, storage)
+    service = FileService(repository, storage, processing_jobs)
     return FileController(service)
 
 
@@ -44,7 +47,7 @@ async def initiate_upload(
 @router.post(
     "/{file_id}/complete",
     response_model=UploadCompletionResponse,
-    status_code=status.HTTP_200_OK,
+    status_code=status.HTTP_202_ACCEPTED,
 )
 async def complete_upload(
     file_id: UUID,
@@ -71,4 +74,12 @@ async def complete_upload(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This file upload has already been rejected.",
+        ) from error
+    except ProcessingQueueUnavailableError as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "The file was validated, but processing could not be queued. "
+                "Retry this completion request."
+            ),
         ) from error
