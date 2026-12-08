@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from uuid import UUID
 
 from app.repositories.file_repository import FileRecord
+from app.repositories.processing_job_repository import ProcessingJobRecord
 from app.schemas.file_schema import UploadInitiationRequest
 from app.services.file_service import FileService
 
@@ -45,10 +46,33 @@ class FakeStorage:
         return "https://storage.example/presigned"
 
 
+class FakeProcessingJobs:
+    async def get_or_create_for_file(
+        self,
+        _file_id: UUID,
+    ) -> ProcessingJobRecord:
+        assert isinstance(_file_id, UUID)
+        raise AssertionError("Upload initiation does not create processing jobs.")
+
+    async def mark_dispatched(self, _job_id: UUID) -> None:
+        assert isinstance(_job_id, UUID)
+        raise AssertionError("Upload initiation does not dispatch jobs.")
+
+
+def fail_if_dispatched(job_id: UUID) -> None:
+    assert isinstance(job_id, UUID)
+    raise AssertionError("Upload initiation does not dispatch jobs.")
+
+
 def test_initiate_upload_creates_record_and_returns_upload_details() -> None:
     repository = FakeRepository()
     storage = FakeStorage()
-    service = FileService(repository, storage)
+    service = FileService(
+        repository,
+        storage,
+        FakeProcessingJobs(),
+        fail_if_dispatched,
+    )
     request = UploadInitiationRequest(
         filename="report.pdf",
         file_size_bytes=512,

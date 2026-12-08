@@ -7,10 +7,12 @@ import pymupdf
 import pytest
 
 from app.repositories.file_repository import FileRecord
+from app.repositories.processing_job_repository import ProcessingJobRecord
 from app.schemas.file_schema import UploadCompletionResponse
 from app.services.file_service import (
     FileService,
     InvalidUploadedFileError,
+    ProcessingQueueUnavailableError,
     UploadNotReadyError,
 )
 from app.validators.pdf_validator import MAX_UPLOAD_SIZE_BYTES
@@ -118,6 +120,34 @@ class FakeStorage:
         self.copy_count += 1
 
 
+class FakeProcessingJobs:
+    def __init__(self) -> None:
+        self.job: ProcessingJobRecord | None = None
+        self.dispatched = False
+
+    async def get_or_create_for_file(
+        self,
+        file_id: UUID,
+    ) -> ProcessingJobRecord:
+        if self.job is None:
+            self.job = ProcessingJobRecord(
+                id=uuid4(),
+                file_id=file_id,
+                status="queued",
+                attempts=0,
+                max_attempts=3,
+                dispatched_at=None,
+                error_message=None,
+            )
+        return self.job
+
+    async def mark_dispatched(self, job_id: UUID) -> None:
+        assert self.job is not None
+        assert self.job.id == job_id
+        self.dispatched = True
+        self.job = replace(self.job, dispatched_at=datetime.now(timezone.utc))
+
+
 def create_pdf_bytes() -> bytes:
     document = pymupdf.open()
     document.new_page()
@@ -146,7 +176,14 @@ def test_complete_upload_validates_copies_and_is_idempotent() -> None:
     content = create_pdf_bytes()
     repository = FakeRepository(create_pending_record(file_id))
     storage = FakeStorage({staging_key: content})
-    service = FileService(repository, storage)
+    processing_jobs = FakeProcessingJobs()
+    dispatched_jobs: list[UUID] = []
+    service = FileService(
+        repository,
+        storage,
+        processing_jobs,
+        lambda job_id: dispatched_jobs.append(job_id),
+    )
 
     first_response = asyncio.run(service.complete_upload(file_id))
     second_response = asyncio.run(service.complete_upload(file_id))
@@ -155,12 +192,16 @@ def test_complete_upload_validates_copies_and_is_idempotent() -> None:
         file_id=file_id,
         upload_status="validated",
         file_size_bytes=len(content),
+        processing_job_id=processing_jobs.job.id,
+        processing_status="queued",
     )
     assert first_response == expected_response
     assert second_response == expected_response
     assert storage.copy_count == 1
     assert repository.file_record is not None
     assert repository.file_record.upload_status == "validated"
+    assert processing_jobs.dispatched
+    assert dispatched_jobs == [processing_jobs.job.id]
 
 
 def test_complete_upload_rejects_non_pdf_and_keeps_staging_object() -> None:
@@ -168,7 +209,7 @@ def test_complete_upload_rejects_non_pdf_and_keeps_staging_object() -> None:
     staging_key = f"staging/{file_id}.pdf"
     repository = FakeRepository(create_pending_record(file_id))
     storage = FakeStorage({staging_key: b"not a PDF"})
-    service = FileService(repository, storage)
+    service = FileService(repository, storage, FakeProcessingJobs())
 
     with pytest.raises(InvalidUploadedFileError):
         asyncio.run(service.complete_upload(file_id))
@@ -182,7 +223,7 @@ def test_complete_upload_rejects_non_pdf_and_keeps_staging_object() -> None:
 def test_complete_upload_leaves_record_pending_if_staging_object_is_missing() -> None:
     file_id = uuid4()
     repository = FakeRepository(create_pending_record(file_id))
-    service = FileService(repository, FakeStorage({}))
+    service = FileService(repository, FakeStorage({}), FakeProcessingJobs())
 
     with pytest.raises(UploadNotReadyError):
         asyncio.run(service.complete_upload(file_id))
@@ -199,7 +240,7 @@ def test_complete_upload_bounds_download_if_staging_changes_after_head() -> None
         {staging_key: b"x" * (MAX_UPLOAD_SIZE_BYTES + 1)},
         reported_lengths={staging_key: 1024},
     )
-    service = FileService(repository, storage)
+    service = FileService(repository, storage, FakeProcessingJobs())
 
     with pytest.raises(InvalidUploadedFileError):
         asyncio.run(service.complete_upload(file_id))
@@ -216,7 +257,17 @@ def test_complete_upload_can_retry_after_copy_when_database_update_fails() -> No
     content = create_pdf_bytes()
     repository = FailFirstValidationRepository(create_pending_record(file_id))
     storage = FakeStorage({staging_key: content})
-    service = FileService(repository, storage)
+    processing_jobs = FakeProcessingJobs()
+
+    def dispatch_noop(job_id: UUID) -> None:
+        assert isinstance(job_id, UUID)
+
+    service = FileService(
+        repository,
+        storage,
+        processing_jobs,
+        dispatch_noop,
+    )
 
     with pytest.raises(RuntimeError, match="Simulated database update failure"):
         asyncio.run(service.complete_upload(file_id))
@@ -235,3 +286,43 @@ def test_complete_upload_can_retry_after_copy_when_database_update_fails() -> No
     assert repository.file_record.upload_status == "validated"
     assert repository.validation_attempts == 2
     assert storage.copy_count == 2
+
+
+def test_complete_upload_can_retry_when_celery_dispatch_fails() -> None:
+    file_id = uuid4()
+    staging_key = f"staging/{file_id}.pdf"
+    content = create_pdf_bytes()
+    repository = FakeRepository(create_pending_record(file_id))
+    storage = FakeStorage({staging_key: content})
+    processing_jobs = FakeProcessingJobs()
+    dispatched_jobs: list[UUID] = []
+    dispatch_attempts = 0
+
+    def dispatch(job_id: UUID) -> None:
+        nonlocal dispatch_attempts
+        dispatch_attempts += 1
+        if dispatch_attempts == 1:
+            raise ProcessingQueueUnavailableError("Redis is unavailable.")
+        dispatched_jobs.append(job_id)
+
+    service = FileService(
+        repository,
+        storage,
+        processing_jobs,
+        dispatch,
+    )
+
+    with pytest.raises(ProcessingQueueUnavailableError):
+        asyncio.run(service.complete_upload(file_id))
+
+    assert repository.file_record is not None
+    assert repository.file_record.upload_status == "validated"
+    assert processing_jobs.job is not None
+    assert not processing_jobs.dispatched
+
+    response = asyncio.run(service.complete_upload(file_id))
+
+    assert response.processing_job_id == processing_jobs.job.id
+    assert response.processing_status == "queued"
+    assert processing_jobs.dispatched
+    assert dispatched_jobs == [processing_jobs.job.id]
