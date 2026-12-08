@@ -1,6 +1,11 @@
+import asyncio
+from collections.abc import Callable
 from uuid import UUID, uuid4
 
 from app.repositories.file_repository import FileRepository
+from app.repositories.processing_job_repository import (
+    ProcessingJobRepository,
+)
 from app.schemas.file_schema import (
     UploadCompletionResponse,
     UploadInitiationRequest,
@@ -18,6 +23,10 @@ from app.validators.pdf_validator import (
     validate_pdf_content,
     validate_uploaded_object_metadata,
     validate_upload_metadata,
+)
+from app.workers.queue import (
+    ProcessingQueueUnavailableError,
+    dispatch_processing_job,
 )
 
 
@@ -42,9 +51,13 @@ class FileService:
         self,
         repository: FileRepository,
         storage: R2Storage,
+        processing_jobs: ProcessingJobRepository,
+        dispatch_job: Callable[[UUID], None] = dispatch_processing_job,
     ) -> None:
         self._repository = repository
         self._storage = storage
+        self._processing_jobs = processing_jobs
+        self._dispatch_job = dispatch_job
 
     async def initiate_upload(
         self,
@@ -87,9 +100,8 @@ class FileService:
                 raise RuntimeError(
                     "A validated file record must have a verified file size."
                 )
-            return UploadCompletionResponse(
+            return await self._ensure_processing_queued(
                 file_id=file_id,
-                upload_status="validated",
                 file_size_bytes=file_record.file_size_bytes,
             )
         if file_record.upload_status == "rejected":
@@ -125,9 +137,8 @@ class FileService:
             file_size_bytes=final_size,
         )
         if validated_record is not None:
-            return UploadCompletionResponse(
+            return await self._ensure_processing_queued(
                 file_id=file_id,
-                upload_status="validated",
                 file_size_bytes=final_size,
             )
 
@@ -139,9 +150,8 @@ class FileService:
                 raise RuntimeError(
                     "A validated file record must have a verified file size."
                 )
-            return UploadCompletionResponse(
+            return await self._ensure_processing_queued(
                 file_id=file_id,
-                upload_status="validated",
                 file_size_bytes=current_record.file_size_bytes,
             )
         if current_record.upload_status == "rejected":
@@ -181,9 +191,8 @@ class FileService:
                 raise RuntimeError(
                     "A validated file record must have a verified file size."
                 )
-            return UploadCompletionResponse(
+            return await self._ensure_processing_queued(
                 file_id=file_id,
-                upload_status="validated",
                 file_size_bytes=file_record.file_size_bytes,
             )
         if file_record.upload_status == "rejected":
@@ -203,3 +212,27 @@ class FileService:
         if current_record.upload_status == "rejected":
             return True
         raise RuntimeError("The invalid file upload could not be rejected.")
+
+    async def _ensure_processing_queued(
+        self,
+        *,
+        file_id: UUID,
+        file_size_bytes: int,
+    ) -> UploadCompletionResponse:
+        job = await self._processing_jobs.get_or_create_for_file(file_id)
+        if job.status == "queued" and (
+            job.dispatched_at is None or job.error_message is not None
+        ):
+            try:
+                await asyncio.to_thread(self._dispatch_job, job.id)
+            except ProcessingQueueUnavailableError:
+                raise
+            await self._processing_jobs.mark_dispatched(job.id)
+
+        return UploadCompletionResponse(
+            file_id=file_id,
+            upload_status="validated",
+            file_size_bytes=file_size_bytes,
+            processing_job_id=job.id,
+            processing_status=job.status,
+        )
