@@ -20,6 +20,8 @@ page text in a worker.
   and content type, opens the PDF with PyMuPDF, copies it from a staging key
   to its final R2 key, records its verified size and status in PostgreSQL,
   creates or reuses one processing job, and publishes the job ID to Celery.
+- `GET /processing-jobs/{job_id}` returns the job's status and attempt counts
+  from PostgreSQL.
 - A synchronous Celery worker downloads the finalized object, extracts text
   per page with PyMuPDF, and stores page results and job status in PostgreSQL.
 - Temporary worker failures are retried up to the job's configured attempt
@@ -30,9 +32,8 @@ page text in a worker.
 - The R2 bucket is intended to remain private. Uploads use a presigned URL
   rather than making the bucket public.
 
-The API does not yet provide processing-status or extracted-text retrieval
-endpoints. Job state and extracted pages are persisted in PostgreSQL, but
-clients currently only receive the job ID from upload completion.
+The API provides a processing-status endpoint. The extracted-text retrieval
+endpoint is still to be built; extracted pages are persisted in PostgreSQL.
 
 ## Technology stack
 
@@ -47,9 +48,9 @@ clients currently only receive the job ID from upload completion.
 | Tests | pytest |
 
 The SQL schema includes `files`, `processing_jobs`, and `extracted_pages`.
-The application creates processing jobs and the worker writes extracted pages.
-The API endpoints for querying those jobs and retrieving extracted text are
-still to be built.
+The application creates processing jobs, clients can retrieve job status, and
+the worker writes extracted pages. The API endpoint for retrieving extracted
+text is still to be built.
 
 ## Architecture and upload lifecycle
 
@@ -196,6 +197,28 @@ Example success response:
 }
 ```
 
+### `GET /processing-jobs/{job_id}`
+
+Returns the processing job identified by the job ID returned from upload
+completion. The response includes the job ID, associated file ID, current
+status, attempt counts, and dispatch time. It does not expose the worker's raw
+internal error message.
+
+Example response:
+
+```json
+{
+  "id": "11111111-1111-1111-1111-111111111111",
+  "file_id": "00000000-0000-0000-0000-000000000000",
+  "status": "processing",
+  "attempts": 1,
+  "max_attempts": 3,
+  "dispatched_at": "2026-12-09T12:00:00Z"
+}
+```
+
+If no job exists for the supplied ID, the endpoint returns `404 Not Found`.
+
 ### Client integration sequence
 
 An integrating application should:
@@ -206,8 +229,9 @@ An integrating application should:
 3. Only after the storage upload succeeds, call
    `POST /files/{file_id}/complete`.
 4. Treat `202 Accepted` as “processing was accepted,” not “PDF processing
-   finished.” Save the returned processing-job ID so the client can use the
-   future status/results endpoints.
+   finished.” Save the returned processing-job ID and poll
+   `GET /processing-jobs/{job_id}` to check its status.
+5. Retrieve extracted text once the results endpoint is implemented.
 
 If the upload URL expires before the client uploads, the client must request
 new upload instructions; the current API does not include an endpoint to
@@ -323,8 +347,7 @@ python -m pytest
 
 1. Add authentication/authorization and operational protections before
    exposing the upload API to untrusted clients.
-2. Add API endpoints for clients to check processing status and retrieve
-   extracted text.
+2. Add an API endpoint for clients to retrieve extracted text.
 3. Add a background dispatch relay/outbox if processing jobs must recover
    automatically when Redis is unavailable and clients do not retry.
 4. Add operational configuration, deployment support, live R2/PostgreSQL/
