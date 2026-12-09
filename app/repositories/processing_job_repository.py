@@ -83,3 +83,29 @@ class ProcessingJobRepository:
         async with self._pool.connection() as connection:
             async with connection.cursor() as cursor:
                 await cursor.execute(query, (job_id,))
+
+    async def get_by_id(
+        self,
+        job_id: UUID,
+    ) -> ProcessingJobRecord | None:
+        query = """
+            SELECT
+                id,
+                file_id,
+                status,
+                attempts,
+                max_attempts,
+                dispatched_at,
+                error_message
+            FROM processing_jobs
+            WHERE id = %s
+        """
+
+        async with self._pool.connection() as connection:
+            async with connection.cursor(
+                row_factory=class_row(ProcessingJobRecord)
+            ) as cursor:
+                await cursor.execute(query, (job_id,))
+                job = await cursor.fetchone()
+
+        return job
