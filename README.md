@@ -22,6 +22,8 @@ page text in a worker.
   creates or reuses one processing job, and publishes the job ID to Celery.
 - `GET /processing-jobs/{job_id}` returns the job's status and attempt counts
   from PostgreSQL.
+- `GET /processing-jobs/{job_id}/pages` returns extracted page text from
+  PostgreSQL after the job succeeds, with pagination.
 - A synchronous Celery worker downloads the finalized object, extracts text
   per page with PyMuPDF, and stores page results and job status in PostgreSQL.
 - Temporary worker failures are retried up to the job's configured attempt
@@ -32,8 +34,8 @@ page text in a worker.
 - The R2 bucket is intended to remain private. Uploads use a presigned URL
   rather than making the bucket public.
 
-The API provides a processing-status endpoint. The extracted-text retrieval
-endpoint is still to be built; extracted pages are persisted in PostgreSQL.
+The API provides processing-status and extracted-text retrieval endpoints.
+Extracted pages are persisted in PostgreSQL.
 
 ## Technology stack
 
@@ -49,8 +51,8 @@ endpoint is still to be built; extracted pages are persisted in PostgreSQL.
 
 The SQL schema includes `files`, `processing_jobs`, and `extracted_pages`.
 The application creates processing jobs, clients can retrieve job status, and
-the worker writes extracted pages. The API endpoint for retrieving extracted
-text is still to be built.
+the worker writes extracted pages that clients can retrieve after processing
+succeeds.
 
 ## Architecture and upload lifecycle
 
@@ -219,6 +221,39 @@ Example response:
 
 If no job exists for the supplied ID, the endpoint returns `404 Not Found`.
 
+### `GET /processing-jobs/{job_id}/pages`
+
+Returns the extracted text for a succeeded processing job. Pages are ordered
+by page number and paginated with `limit` (default 50, maximum 100) and
+`offset` (default 0).
+
+Example request:
+
+```http
+GET /processing-jobs/11111111-1111-1111-1111-111111111111/pages?limit=50&offset=0
+```
+
+Example response:
+
+```json
+{
+  "job_id": "11111111-1111-1111-1111-111111111111",
+  "status": "succeeded",
+  "limit": 50,
+  "offset": 0,
+  "pages": [
+    {
+      "page_number": 1,
+      "extracted_text": "Text extracted from the first page."
+    }
+  ]
+}
+```
+
+An unknown job returns `404 Not Found`. If processing is queued or in progress,
+the endpoint returns `409 Conflict` with the current status. A failed job also
+returns `409 Conflict`; its raw internal error is not included in the response.
+
 ### Client integration sequence
 
 An integrating application should:
@@ -231,7 +266,9 @@ An integrating application should:
 4. Treat `202 Accepted` as “processing was accepted,” not “PDF processing
    finished.” Save the returned processing-job ID and poll
    `GET /processing-jobs/{job_id}` to check its status.
-5. Retrieve extracted text once the results endpoint is implemented.
+5. After the job status is `succeeded`, retrieve page text from
+   `GET /processing-jobs/{job_id}/pages`; use `limit` and `offset` to page
+   through documents with many pages.
 
 If the upload URL expires before the client uploads, the client must request
 new upload instructions; the current API does not include an endpoint to
@@ -347,8 +384,9 @@ python -m pytest
 
 1. Add authentication/authorization and operational protections before
    exposing the upload API to untrusted clients.
-2. Add an API endpoint for clients to retrieve extracted text.
-3. Add a background dispatch relay/outbox if processing jobs must recover
+2. Add a background dispatch relay/outbox if processing jobs must recover
    automatically when Redis is unavailable and clients do not retry.
-4. Add operational configuration, deployment support, live R2/PostgreSQL/
+3. Add operational configuration, deployment support, live R2/PostgreSQL/
    Redis integration tests, and load testing when ready.
+
+nitiate an upload, upload directly to R2, complete and validate it, queue a job through Celery/Redis, extract pages in the worker, check job status, and retrieve extracted text by job ID.  done
